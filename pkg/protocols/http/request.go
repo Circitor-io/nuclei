@@ -31,6 +31,7 @@ import (
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/generators"
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/helpers/eventcreator"
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/helpers/responsehighlighter"
+	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/hoststop"
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/interactsh"
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/protocolstate"
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/http/httpclientpool"
@@ -942,7 +943,7 @@ func (request *Request) executeRequest(input *contextargs.Context, generatedRequ
 			_, _ = io.CopyN(io.Discard, resp.Body, drainReqSize)
 			_ = resp.Body.Close()
 		}
-		output.LogRequest(request.options.Output, request.options.TemplatePath, formedURL, request.Type().String(), request.traceDetail(generatedRequest, timeStart, 0, -1), err)
+		output.LogRequest(request.options.Output, request.options.TemplatePath, formedURL, request.Type().String(), request.traceDetail(generatedRequest, timeStart, 0, -1, ""), err)
 		request.options.Progress.IncrementErrorsBy(1)
 
 		// In case of interactsh markers and request times out, still send
@@ -1021,11 +1022,12 @@ func (request *Request) executeRequest(input *contextargs.Context, generatedRequ
 	})
 
 	// evaluate responses continuously until first redirect request in reverse order
+	firstResponse := true // the final response; host stop rules look at it only
 	for respChain.Has() {
 		// fill buffers, read response body and reuse connection
 		if err := respChain.Fill(); err != nil {
 			if !traced {
-				output.LogRequest(request.options.Output, request.options.TemplatePath, formedURL, request.Type().String(), request.traceDetail(generatedRequest, timeStart, resp.StatusCode, -1), err)
+				output.LogRequest(request.options.Output, request.options.TemplatePath, formedURL, request.Type().String(), request.traceDetail(generatedRequest, timeStart, resp.StatusCode, -1, ""), err)
 			}
 			return errors.Wrap(err, "could not generate response chain")
 		}
@@ -1120,9 +1122,22 @@ func (request *Request) executeRequest(input *contextargs.Context, generatedRequ
 		}
 		outputEvent["curl-command"] = curlCommand
 
+		// a response that matches a host stop rule stops the host: nothing more is
+		// sent to it and nothing is matched on the block page
+		var stopped string
+		stopCache, stopRules := request.options.HostErrorsCache.(*hoststop.Cache)
+		if stopRules && firstResponse {
+			if stopped = stopCache.Match(outputEvent, request.Match); stopped != "" {
+				stopCache.Stop(input, stopped)
+				gologger.Warning().Msgf("[%s] Stopped all requests to %s: the response matched host stop rule %q", request.options.TemplateID, input.MetaInput.Input, stopped)
+			}
+		}
 		if !traced {
-			output.LogRequest(request.options.Output, request.options.TemplatePath, formedURL, request.Type().String(), request.traceDetail(generatedRequest, timeStart, statusCode, respChain.Body().Len()), nil)
+			output.LogRequest(request.options.Output, request.options.TemplatePath, formedURL, request.Type().String(), request.traceDetail(generatedRequest, timeStart, statusCode, respChain.Body().Len(), stopped), nil)
 			traced = true
+		}
+		if stopped != "" {
+			return errx
 		}
 		if input.MetaInput.CustomIP != "" {
 			outputEvent["ip"] = input.MetaInput.CustomIP
@@ -1201,6 +1216,7 @@ func (request *Request) executeRequest(input *contextargs.Context, generatedRequ
 		if (request.options.Options.StopAtFirstMatch || request.options.StopAtFirstMatch || request.StopAtFirstMatch) && event.HasResults() {
 			return nil
 		}
+		firstResponse = false
 		// proceed with previous response
 		// we evaluate operators recursively for each response
 		// until we reach the first redirect response
@@ -1420,7 +1436,7 @@ func (request *Request) isUnresponsiveAddress(input *contextargs.Context) bool {
 // traceDetail returns what the trace log writes about a sent request with
 // -trace-log-detail, or nil without it. responseBytes is -1 when no response
 // body was read.
-func (request *Request) traceDetail(generatedRequest *generatedRequest, sentAt time.Time, statusCode, responseBytes int) *output.RequestDetail {
+func (request *Request) traceDetail(generatedRequest *generatedRequest, sentAt time.Time, statusCode, responseBytes int, stopped string) *output.RequestDetail {
 	if !request.options.Options.TraceLogDetail {
 		return nil
 	}
@@ -1437,5 +1453,6 @@ func (request *Request) traceDetail(generatedRequest *generatedRequest, sentAt t
 		ResponseBytes: responseBytes,
 		Duration:      time.Since(sentAt),
 		SentAt:        sentAt,
+		Stopped:       stopped,
 	}
 }
