@@ -1,0 +1,66 @@
+# Build, test and publish one patch branch: circitor/v<upstream version> → release
+# v<upstream version>-circitor.<n>, the next free <n>. Run by hand, or by sync-upstream.yml.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream version the patch branch is on, without v (3.11.1)"
+        required: true
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+    outputs:
+      tag:
+        value: ${{ jobs.release.outputs.tag }}
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: circitor/v${{ inputs.version }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Test the patches
+        run: go test -count=1 ./pkg/output/ ./pkg/protocols/common/hoststop/ && go test -count=1 -run 'HostStop|Trace|HostCache' ./pkg/protocols/http/
+
+      - name: Next release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=1
+          while git rev-parse -q --verify "refs/tags/v${{ inputs.version }}-circitor.$n" >/dev/null; do n=$((n + 1)); done
+          echo "tag=v${{ inputs.version }}-circitor.$n" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: |
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o build/$arch/nuclei ./cmd/nuclei
+            (cd build/$arch && zip -q "../../dist/nuclei_${{ inputs.version }}_linux_${arch}.zip" nuclei)
+          done
+          (cd dist && sha256sum *.zip > "nuclei_${{ inputs.version }}_checksums.txt")
+          cat dist/*_checksums.txt
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git log --format='- %s' "v${{ inputs.version }}..HEAD" > notes.md
+          gh release create "${{ steps.tag.outputs.tag }}" dist/* --target "$(git rev-parse HEAD)" \
+            --title "${{ steps.tag.outputs.tag }}" --notes-file notes.md

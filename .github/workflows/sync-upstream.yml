@@ -1,0 +1,93 @@
+# Daily: when upstream nuclei has a release newer than our newest patch branch, rebase the patch
+# series onto it (new branch circitor/v<new>), release it, and ask for the scanner's install
+# script to be bumped. A series that no longer applies opens an issue here instead.
+name: sync-upstream
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  rebase:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.rebase.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Rebase onto a new upstream release
+        id: rebase
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "circitor-sync"
+          git config user.email "circitor-sync@users.noreply.github.com"
+          git remote add upstream https://github.com/projectdiscovery/nuclei.git
+          git fetch -q upstream --tags
+          latest=$(gh release view --repo projectdiscovery/nuclei --json tagName -q .tagName | sed 's/^v//')
+          current=$(git branch -r --list 'origin/circitor/v*' | sed 's#.*circitor/v##' | sort -V | tail -1)
+          echo "upstream $latest, ours $current"
+          if [ -z "$latest" ] || [ "$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -1)" = "$current" ]; then
+            echo "Nothing new."; exit 0
+          fi
+          git switch -q -c "circitor/v$latest" "v$latest"
+          if ! git cherry-pick "v$current..origin/circitor/v$current"; then
+            git cherry-pick --abort || true
+            gh issue create --title "Patch series does not apply to v$latest" \
+              --body "The patches of circitor/v$current no longer apply to upstream v$latest. Rebase them by hand (scanner docs/TOOLS.md, Forks), push circitor/v$latest, then run the release workflow."
+            exit 0
+          fi
+          git push -q origin "circitor/v$latest"
+          echo "version=$latest" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: rebase
+    if: needs.rebase.outputs.version != ''
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.rebase.outputs.version }}
+
+  bump-scanner:
+    needs: [rebase, release]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.rebase.outputs.version }}
+      TAG: ${{ needs.release.outputs.tag }}
+      SCANNER_TOKEN: ${{ secrets.SCANNER_REPO_TOKEN }}
+    steps:
+      - name: Open a PR in the scanner bumping install-nuclei.sh and the driver
+        id: pr
+        if: env.SCANNER_TOKEN != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.SCANNER_REPO_TOKEN }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*_checksums.txt' --output checksums.txt
+          amd64=$(awk '/linux_amd64.zip/ {print $1}' checksums.txt)
+          arm64=$(awk '/linux_arm64.zip/ {print $1}' checksums.txt)
+          gh repo clone Circitor-io/scanner scanner -- -q
+          cd scanner
+          git config user.name "circitor-sync"
+          git config user.email "circitor-sync@users.noreply.github.com"
+          git switch -q -c "nuclei-$TAG"
+          sed -i "s/^VERSION=.*/VERSION=$VERSION/; s/^RELEASE=.*/RELEASE=$TAG/; s/ARCH=amd64; SHA256=[0-9a-f]*/ARCH=amd64; SHA256=$amd64/; s/ARCH=arm64; SHA256=[0-9a-f]*/ARCH=arm64; SHA256=$arm64/" docker/install-nuclei.sh
+          sed -i "s/^pub const VERSION: &str = \".*\";/pub const VERSION: \&str = \"$VERSION\";/" src/tools/nuclei.rs
+          git commit -qam "Upgrade nuclei to $TAG (upstream v$VERSION with our patches)"
+          git push -q origin "nuclei-$TAG"
+          gh pr create --base master --head "nuclei-$TAG" --title "Upgrade nuclei to $TAG" \
+            --body "Upstream nuclei v$VERSION with our patch series rebased onto it ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG). Rebuild the image, run the upgrade guards (make test_scanner) and follow docs/TOOLS.md, Upgrading a tool."
+
+      - name: Without a PR, open an issue here
+        if: steps.pr.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "Upgrade the scanner to $TAG" \
+            --body "Release $TAG (upstream v$VERSION with our patches) is out, but no PR could be opened in Circitor-io/scanner (SCANNER_REPO_TOKEN missing or refused). Bump docker/install-nuclei.sh (VERSION, RELEASE, checksums) and the driver's VERSION by hand, then run the upgrade guards (docs/TOOLS.md)."
