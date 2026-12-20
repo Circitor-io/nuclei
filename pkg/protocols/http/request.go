@@ -942,7 +942,7 @@ func (request *Request) executeRequest(input *contextargs.Context, generatedRequ
 			_, _ = io.CopyN(io.Discard, resp.Body, drainReqSize)
 			_ = resp.Body.Close()
 		}
-		request.options.Output.Request(request.options.TemplatePath, formedURL, request.Type().String(), err)
+		output.LogRequest(request.options.Output, request.options.TemplatePath, formedURL, request.Type().String(), request.traceDetail(generatedRequest, timeStart, 0, -1), err)
 		request.options.Progress.IncrementErrorsBy(1)
 
 		// In case of interactsh markers and request times out, still send
@@ -986,7 +986,11 @@ func (request *Request) executeRequest(input *contextargs.Context, generatedRequ
 	}
 
 	gologger.Verbose().Msgf("[%s] Sent HTTP request to %s", request.options.TemplateID, formedURL)
-	request.options.Output.Request(request.options.TemplatePath, formedURL, request.Type().String(), err)
+	// with -trace-log-detail the request is logged once its response is read (status, size)
+	traced := !request.options.Options.TraceLogDetail
+	if traced {
+		request.options.Output.Request(request.options.TemplatePath, formedURL, request.Type().String(), err)
+	}
 
 	duration := time.Since(timeStart)
 
@@ -1020,6 +1024,9 @@ func (request *Request) executeRequest(input *contextargs.Context, generatedRequ
 	for respChain.Has() {
 		// fill buffers, read response body and reuse connection
 		if err := respChain.Fill(); err != nil {
+			if !traced {
+				output.LogRequest(request.options.Output, request.options.TemplatePath, formedURL, request.Type().String(), request.traceDetail(generatedRequest, timeStart, resp.StatusCode, -1), err)
+			}
 			return errors.Wrap(err, "could not generate response chain")
 		}
 
@@ -1112,6 +1119,11 @@ func (request *Request) executeRequest(input *contextargs.Context, generatedRequ
 			hostname = hostname[:i]
 		}
 		outputEvent["curl-command"] = curlCommand
+
+		if !traced {
+			output.LogRequest(request.options.Output, request.options.TemplatePath, formedURL, request.Type().String(), request.traceDetail(generatedRequest, timeStart, statusCode, respChain.Body().Len()), nil)
+			traced = true
+		}
 		if input.MetaInput.CustomIP != "" {
 			outputEvent["ip"] = input.MetaInput.CustomIP
 		} else {
@@ -1403,4 +1415,27 @@ func (request *Request) isUnresponsiveAddress(input *contextargs.Context) bool {
 		return request.options.HostErrorsCache.Check(request.options.ProtocolType.String(), input)
 	}
 	return false
+}
+
+// traceDetail returns what the trace log writes about a sent request with
+// -trace-log-detail, or nil without it. responseBytes is -1 when no response
+// body was read.
+func (request *Request) traceDetail(generatedRequest *generatedRequest, sentAt time.Time, statusCode, responseBytes int) *output.RequestDetail {
+	if !request.options.Options.TraceLogDetail {
+		return nil
+	}
+	var method string
+	switch {
+	case generatedRequest.rawRequest != nil:
+		method = generatedRequest.rawRequest.Method
+	case generatedRequest.request != nil:
+		method = generatedRequest.request.Method
+	}
+	return &output.RequestDetail{
+		Method:        method,
+		StatusCode:    statusCode,
+		ResponseBytes: responseBytes,
+		Duration:      time.Since(sentAt),
+		SentAt:        sentAt,
+	}
 }
