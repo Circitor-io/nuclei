@@ -36,7 +36,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Test the patches
-        run: go test -count=1 ./pkg/output/ ./pkg/protocols/common/hoststop/ && go test -count=1 -run 'HostStop|Trace|HostCache' ./pkg/protocols/http/
+        run: go test -count=1 ./pkg/output/ ./pkg/protocols/common/hoststop/ && go test -count=1 -run 'HostStop|Trace|HostCache' ./pkg/protocols/http/ && go test -count=1 -run VerifyTLS ./pkg/protocols/http/httpclientpool/
 
       - name: Next release tag
         id: tag

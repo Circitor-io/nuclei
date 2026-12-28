@@ -8,6 +8,7 @@ flag that is off by default, so nuclei behaves as upstream unless the flag is gi
 |---|---|
 | `-trace-log-detail` (`-tld`) | method, status code, response size, duration and send time of each HTTP request in the trace log (`-tlog`) |
 | `-host-stop-matchers` (`-hsm`) | a file of matcher rules: the first HTTP response that matches one stops every further request to its host, and the trace log names the rule |
+| `-verify-tls` (`-vtls`) | HTTP requests verify the target's TLS certificate (a chain to the system roots, the host name) and refuse the connection otherwise, with no ztls fallback; the connection still goes through fastdialer, so its resolver and `-lna` apply |
 
 Each patch is offered upstream as a pull request; a merged patch is dropped from the series at
 the next release.
